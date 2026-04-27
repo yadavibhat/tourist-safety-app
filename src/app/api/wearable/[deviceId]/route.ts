@@ -1,8 +1,9 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { z } from "zod";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
-import { createSecureSupabaseClient, securityHeaders } from "@/lib/secure-db";
+import { createSupabaseAdminClient } from "@/lib/supabase";
+import { securityHeaders } from "@/lib/secure-db";
 
 // Zod schemas for input validation
 const WearableDataSchema = z.object({
@@ -15,37 +16,51 @@ const WearableDataSchema = z.object({
 });
 
 // Device ID validation schema
-const DeviceIdSchema = z.string().min(10).max(50).regex(/^[a-zA-Z0-9_-]+$/);
+const DeviceIdSchema = z.string().min(5).max(50).regex(/^[a-zA-Z0-9_-]+$/);
 
-// Rate limiting configuration
-const getRateLimiter = () => {
+// Rate limiting configuration (gracefully skips if Upstash is not configured)
+const getRateLimiter = (): Ratelimit | null => {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
 
   if (!url || !token) {
-    throw new Error(
-      "Missing Upstash Redis env vars. Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN."
-    );
+    console.warn("Upstash Redis not configured — rate limiting disabled.");
+    return null;
   }
 
   return new Ratelimit({
     redis: new Redis({ url, token }),
-    limiter: Ratelimit.slidingWindow(10, "10 s"), // 10 requests per 10 seconds per device
+    limiter: Ratelimit.slidingWindow(10, "10 s"),
   });
 };
 
-let rateLimiter: Ratelimit | undefined;
-const getRateLimit = () => {
-  if (!rateLimiter) {
+let rateLimiter: Ratelimit | null | undefined;
+const getRateLimit = (): Ratelimit | null => {
+  if (rateLimiter === undefined) {
     rateLimiter = getRateLimiter();
   }
   return rateLimiter;
 };
 
+export async function OPTIONS() {
+  return new Response(null, {
+    status: 200,
+    headers: {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Device-Secret',
+    },
+  });
+}
+
 export async function POST(
-  request: NextRequest,
+  request: Request,
   { params }: { params: Promise<{ deviceId: string }> }
 ) {
+  const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+  };
+
   try {
     const { deviceId } = await params;
     
@@ -54,7 +69,10 @@ export async function POST(
     if (!deviceIdValidation.success) {
       return NextResponse.json(
         { error: "Invalid device ID format" },
-        { status: 400, headers: securityHeaders }
+        { 
+          status: 400, 
+          headers: { ...securityHeaders, ...corsHeaders } 
+        }
       );
     }
 
@@ -63,7 +81,10 @@ export async function POST(
     if (!deviceSecret) {
       return NextResponse.json(
         { error: "Device secret required" },
-        { status: 401, headers: securityHeaders }
+        { 
+          status: 401, 
+          headers: { ...securityHeaders, ...corsHeaders } 
+        }
       );
     }
 
@@ -72,27 +93,38 @@ export async function POST(
     if (deviceSecret !== expectedSecret) {
       return NextResponse.json(
         { error: "Invalid device secret" },
-        { status: 401, headers: securityHeaders }
+        { 
+          status: 401, 
+          headers: { ...securityHeaders, ...corsHeaders } 
+        }
       );
     }
 
-    // Apply rate limiting
-    const identifier = `wearable:${deviceId}`;
-    const { success, limit, reset, remaining } = await getRateLimit().limit(identifier);
+    // Apply rate limiting (skipped if Upstash is not configured)
+    const rl = getRateLimit();
+    let limit = 0, reset = 0, remaining = 0;
+    if (rl) {
+      const identifier = `wearable:${deviceId}`;
+      const result = await rl.limit(identifier);
+      limit = result.limit;
+      reset = result.reset;
+      remaining = result.remaining;
 
-    if (!success) {
-      return NextResponse.json(
-        { error: "Rate limit exceeded", retryAfter: reset },
-        { 
-          status: 429, 
-          headers: {
-            ...securityHeaders,
-            'X-RateLimit-Limit': String(limit),
-            'X-RateLimit-Remaining': String(remaining),
-            'X-RateLimit-Reset': new Date(reset).toISOString(),
+      if (!result.success) {
+        return NextResponse.json(
+          { error: "Rate limit exceeded", retryAfter: reset },
+          { 
+            status: 429, 
+            headers: {
+              ...securityHeaders,
+              ...corsHeaders,
+              'X-RateLimit-Limit': String(limit),
+              'X-RateLimit-Remaining': String(remaining),
+              'X-RateLimit-Reset': new Date(reset).toISOString(),
+            }
           }
-        }
-      );
+        );
+      }
     }
 
     // Validate request body
@@ -102,25 +134,47 @@ export async function POST(
     if (!bodyValidation.success) {
       return NextResponse.json(
         { error: "Invalid request body", details: bodyValidation.error.issues },
-        { status: 400, headers: securityHeaders }
+        { 
+          status: 400, 
+          headers: { ...securityHeaders, ...corsHeaders } 
+        }
       );
     }
 
     const { latitude, longitude, sos_triggered, fall_detected, low_battery, battery_level } = bodyValidation.data;
 
-    const supabase = createSecureSupabaseClient();
+    const supabase = createSupabaseAdminClient();
 
-    // Check if wearable exists and is linked
+    // Check if wearable exists and is linked to a tourist
+    // NOTE: We do NOT check is_connected here — SOS must always go through
+    // even if the device status shows disconnected.
     const { data: wearable, error: wearableError } = await supabase
       .from("wearables")
-      .select("device_id, linked_user_id, is_active")
+      .select("device_id, tourist_id, is_connected")
       .eq("device_id", deviceId)
       .single();
 
-    if (wearableError || !wearable || !wearable.is_active || !wearable.linked_user_id) {
+    if (wearableError || !wearable || !wearable.tourist_id) {
       return NextResponse.json(
         { error: "Wearable device not found or not linked" },
-        { status: 404, headers: securityHeaders }
+        { 
+          status: 404, 
+          headers: { ...securityHeaders, ...corsHeaders } 
+        }
+      );
+    }
+
+    // Get tourist UUID for locations table
+    const { data: tourist } = await supabase
+      .from("tourists")
+      .select("id")
+      .eq("id", wearable.tourist_id)
+      .maybeSingle();
+
+    if (!tourist) {
+      return NextResponse.json(
+        { error: "Tourist profile not found for linked user" },
+        { status: 404, headers: { ...securityHeaders, ...corsHeaders } }
       );
     }
 
@@ -128,37 +182,66 @@ export async function POST(
     const { error: locationError } = await supabase
       .from("locations")
       .insert({
-        clerk_user_id: wearable.linked_user_id,
-        user_id: wearable.linked_user_id,
+        tourist_id: tourist.id,
         latitude,
         longitude,
-        timestamp: new Date().toISOString(),
-        created_at: new Date().toISOString(),
+        accuracy: 10,
         source: "wearable",
-        device_id: deviceId,
+        timestamp: new Date().toISOString(),
       });
 
     if (locationError) {
       console.error("Location insertion error:", locationError);
       return NextResponse.json(
         { error: "Failed to save location data" },
-        { status: 500, headers: securityHeaders }
+        { 
+          status: 500, 
+          headers: { ...securityHeaders, ...corsHeaders } 
+        }
       );
     }
+
+    // --- AI Anomaly Detection Trigger ---
+    try {
+      const { data: recentLocations } = await supabase
+        .from("locations")
+        .select("*")
+        .eq("tourist_id", tourist.id)
+        .order("timestamp", { ascending: false })
+        .limit(10);
+
+      if (recentLocations && recentLocations.length > 2) {
+        import("@/lib/anomaly-detection").then(({ analyzeLocationHistory }) => {
+          analyzeLocationHistory(recentLocations).then(async (anomalyAnalysis) => {
+            if (anomalyAnalysis && anomalyAnalysis.isAnomaly && anomalyAnalysis.confidence > 80) {
+              await supabase.from("alerts").insert({
+                tourist_id: tourist.id,
+                type: "ANOMALY",
+                message: `AI Anomaly Detected (Wearable Data): ${anomalyAnalysis.reason}`,
+                latitude,
+                longitude,
+                created_at: new Date().toISOString(),
+              });
+            }
+          }).catch((err) => console.error("Error analyzing AI Anomaly", err));
+        }).catch((err) => console.error("Failed to import anomaly-detection utility", err));
+      }
+    } catch (err) {
+      console.error("Anomaly detection DB query failed", err);
+    }
+    // ------------------------------------
 
     // Helper function to create alerts
     const createAlert = async (type: string, message?: string) => {
       const { error: alertError } = await supabase
         .from("alerts")
         .insert({
-          clerk_user_id: wearable.linked_user_id,
-          type,
+          tourist_id: tourist.id,
+          type: type.toUpperCase(),
           latitude,
           longitude,
-          timestamp: new Date().toISOString(),
-          device_id: deviceId,
-          status: "OPEN",
           message: message || `${type} detected from wearable device`,
+          created_at: new Date().toISOString(),
         });
 
       if (alertError) {
@@ -168,15 +251,15 @@ export async function POST(
 
     // Create alerts based on data
     if (sos_triggered) {
-      await createAlert("panic", "SOS button activated on wearable device");
+      await createAlert("PANIC", "SOS button activated on wearable device");
     }
 
     if (fall_detected) {
-      await createAlert("fall", "Fall detected by wearable device");
+      await createAlert("FALL_DETECTED", "Fall detected by wearable device");
     }
 
     if (low_battery) {
-      await createAlert("low_battery", `Low battery detected: ${battery_level}%`);
+      await createAlert("LOW_BATTERY", `Low battery detected: ${battery_level}%`);
     }
 
     return NextResponse.json(
@@ -197,6 +280,7 @@ export async function POST(
         status: 200,
         headers: {
           ...securityHeaders,
+          ...corsHeaders,
           'X-RateLimit-Limit': String(limit),
           'X-RateLimit-Remaining': String(remaining),
           'X-RateLimit-Reset': new Date(reset).toISOString(),
@@ -208,7 +292,10 @@ export async function POST(
     console.error("Wearable API error:", error);
     return NextResponse.json(
       { error: "Internal server error" },
-      { status: 500, headers: securityHeaders }
+      { 
+        status: 500, 
+        headers: { ...securityHeaders, ...corsHeaders } 
+      }
     );
   }
 }

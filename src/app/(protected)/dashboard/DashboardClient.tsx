@@ -7,12 +7,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "sonner";
+import { useRouter } from "next/navigation";
 
 const TouristMap = dynamic(() => import("./TouristMap"), {
   ssr: false,
 });
 import { PanicModal } from "./PanicModal";
 import { DashboardLayout } from "@/components/DashboardLayout";
+import { SOSAlertOverlay } from "@/components/SOSAlertOverlay";
 
 type AlertRow = {
   id?: string;
@@ -25,10 +27,12 @@ type AlertRow = {
 export function DashboardClient(props: {
   touristName: string;
   safetyScore: number;
+  wearableLinked: boolean;
   wearableConnected: boolean;
   wearableDeviceId?: string | null;
   initialAlerts: AlertRow[];
 }) {
+  const router = useRouter();
   const [alerts, setAlerts] = React.useState<AlertRow[]>(props.initialAlerts);
   const [panicOpen, setPanicOpen] = React.useState(false);
   const [shareLink, setShareLink] = React.useState<string | null>(null);
@@ -39,6 +43,14 @@ export function DashboardClient(props: {
     accuracy: number | null;
     timestamp?: number;
   } | null>(null);
+
+  // Poll for alert history every 5 seconds for the demo
+  React.useEffect(() => {
+    const interval = setInterval(() => {
+      void refreshAlerts();
+    }, 5000);
+    return () => clearInterval(interval);
+  }, []);
 
   const safetyVariant: "default" | "secondary" | "destructive" =
     props.safetyScore >= 80
@@ -97,7 +109,7 @@ export function DashboardClient(props: {
 
   return (
     <DashboardLayout>
-      <div className="max-w-6xl">
+      <div className="max-w-6xl space-y-4">
         {/* Top bar */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3">
@@ -110,9 +122,9 @@ export function DashboardClient(props: {
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <span
                 className="h-2.5 w-2.5 rounded-full"
-                style={{ backgroundColor: props.wearableConnected ? "#16a34a" : "#9ca3af" }}
+                style={{ backgroundColor: props.wearableConnected ? "#16a34a" : props.wearableLinked ? "#f59e0b" : "#9ca3af" }}
               />
-              Wearable {props.wearableConnected ? "connected" : "not connected"}
+              Wearable {props.wearableConnected ? "connected" : props.wearableLinked ? "linked (not connected)" : "not linked"}
             </div>
             <Button
               type="button"
@@ -185,15 +197,15 @@ export function DashboardClient(props: {
               <CardContent className="space-y-3">
                 <div className="flex items-center justify-between">
                   <div>
-                    <p className="text-sm font-medium">{props.wearableConnected ? "Wearable linked" : "No wearable linked"}</p>
+                    <p className="text-sm font-medium">{props.wearableLinked ? "Wearable linked" : "No wearable linked"}</p>
                     <p className="text-sm text-muted-foreground">
-                      {props.wearableConnected
+                      {props.wearableLinked
                         ? `Device ID: ${props.wearableDeviceId}`
-                        : "Connect a wearable from settings to enable real-time tracking."}
+                        : "Link a wearable from settings to enable real-time tracking."}
                     </p>
                   </div>
                   <Badge variant={props.wearableConnected ? "default" : "secondary"}>
-                    {props.wearableConnected ? "Connected" : "Not connected"}
+                    {props.wearableConnected ? "Connected" : props.wearableLinked ? "Linked" : "Not linked"}
                   </Badge>
                 </div>
                 <div className="text-sm text-muted-foreground">
@@ -218,13 +230,17 @@ export function DashboardClient(props: {
                     {alerts.slice(0, 5).map((a, idx) => (
                       <div key={a.id ?? `${a.type}-${idx}`} className="flex items-center justify-between gap-3">
                         <div>
-                          <div className="text-sm font-medium">{a.type ?? "ALERT"}</div>
+                          <div className="text-sm font-medium">{(a.type ?? "ALERT").toUpperCase()}</div>
                           <div className="text-xs text-muted-foreground">
-                            {a.created_at ? new Date(a.created_at).toLocaleString() : "—"}
+                            {a.created_at ? (() => {
+                              const raw = a.created_at;
+                              const utc = raw.endsWith("Z") || raw.includes("+") ? raw : raw + "Z";
+                              return new Date(utc).toLocaleString();
+                            })() : "—"}
                           </div>
                         </div>
-                        <Badge variant={a.type === "PANIC" ? "destructive" : "secondary"}>
-                          {a.type ?? "ALERT"}
+                        <Badge variant={a.type?.toUpperCase() === "PANIC" ? "destructive" : "secondary"}>
+                          {(a.type ?? "ALERT").toUpperCase()}
                         </Badge>
                       </div>
                     ))}
@@ -260,6 +276,7 @@ export function DashboardClient(props: {
         currentLocation={currentLoc}
         onTriggered={() => void refreshAlerts()}
       />
+      <SOSAlertOverlay />
     </DashboardLayout>
   );
 }

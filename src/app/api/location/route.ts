@@ -31,18 +31,62 @@ export async function POST(request: Request) {
     const { latitude, longitude, accuracy, source } = validation.data;
 
     const supabase = createSecureSupabaseClient(userId);
+
+    const { data: tourist, error: touristError } = await supabase
+      .from("tourists")
+      .select("id")
+      .eq("clerk_user_id", userId)
+      .maybeSingle();
+
+    if (touristError || !tourist) {
+      return NextResponse.json({ ok: false, reason: "tourist_not_found" }, { status: 404, headers: securityHeaders });
+    }
+
     const { error } = await supabase.from("locations").insert({
-      clerk_user_id: userId,
+      tourist_id: tourist.id,
       latitude,
       longitude,
       accuracy,
       source,
-      created_at: new Date().toISOString(),
+      timestamp: new Date().toISOString(),
     });
 
     if (error) {
       return NextResponse.json({ ok: false, reason: "db_error" }, { status: 500, headers: securityHeaders });
     }
+
+    // --- AI Anomaly Detection Trigger ---
+    try {
+      const { data: recentLocations } = await supabase
+        .from("locations")
+        .select("*")
+        .eq("tourist_id", tourist.id)
+        .order("timestamp", { ascending: false })
+        .limit(10);
+
+      // We need at least a few points to detect an anomaly pattern
+      if (recentLocations && recentLocations.length > 2) {
+        // Fire asynchronously to not block the location POST response
+        import("@/lib/anomaly-detection").then(({ analyzeLocationHistory }) => {
+          analyzeLocationHistory(recentLocations).then(async (anomalyAnalysis) => {
+            // Consider anomaly only if high confidence
+            if (anomalyAnalysis && anomalyAnalysis.isAnomaly && anomalyAnalysis.confidence > 80) {
+              await supabase.from("alerts").insert({
+                tourist_id: tourist.id,
+                type: "ANOMALY",
+                message: `Automated anomaly detected: Risk Level ${anomalyAnalysis.risk_level}/100\nReason: ${anomalyAnalysis.reason}`,
+                latitude,
+                longitude,
+                created_at: new Date().toISOString(),
+              });
+            }
+          }).catch((err) => console.error("Error running async AI analysis", err));
+        }).catch((err) => console.error("Failed to import anomaly-detection utility", err));
+      }
+    } catch (err) {
+      console.error("Anomaly detection DB query failed", err);
+    }
+    // ------------------------------------
 
     return NextResponse.json({ ok: true, clerk_user_id: userId }, { headers: securityHeaders });
   } catch {

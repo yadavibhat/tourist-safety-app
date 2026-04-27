@@ -20,7 +20,7 @@ export async function GET(
 
   const { data: alert, error: alertError } = await supabase
     .from("alerts")
-    .select("id,clerk_user_id,type,message,status,latitude,longitude,created_at")
+    .select("id,tourist_id,type,message,resolved,latitude,longitude,created_at")
     .eq("id", alertId)
     .single();
 
@@ -28,35 +28,42 @@ export async function GET(
     return NextResponse.json({ ok: false, reason: "not_found" }, { status: 404 });
   }
 
-  const touristId = alert.clerk_user_id as string;
+  const touristUuid = alert.tourist_id as string;
 
-  const [{ data: tourist }, { data: contacts }, { data: lastGps }, { data: lastWearable }] =
+  const { data: tourist } = await supabase
+    .from("tourists")
+    .select("id,clerk_user_id,full_name,id_type,id_number,destination,trip_start_date,trip_end_date")
+    .eq("id", touristUuid)
+    .maybeSingle();
+
+  const [ { data: contacts }, { data: lastGps }, { data: lastWearable } ] =
     await Promise.all([
-      supabase
-        .from("tourists")
-        .select("full_name,id_type,id_number,destination,trip_start_date,trip_end_date")
-        .eq("clerk_user_id", touristId)
-        .maybeSingle(),
-      supabase
-        .from("emergency_contacts")
-        .select("name,phone_number,relationship,email")
-        .eq("clerk_user_id", touristId),
-      supabase
-        .from("locations")
-        .select("created_at")
-        .eq("clerk_user_id", touristId)
-        .eq("source", "app")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-      supabase
-        .from("locations")
-        .select("created_at")
-        .eq("clerk_user_id", touristId)
-        .eq("source", "wearable")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle(),
+      touristUuid
+        ? supabase
+            .from("emergency_contacts")
+            .select("name,phone,relationship,email")
+            .eq("tourist_id", touristUuid)
+        : Promise.resolve({ data: [] }),
+      touristUuid
+        ? supabase
+            .from("locations")
+            .select("timestamp")
+            .eq("tourist_id", touristUuid)
+            .eq("source", "app")
+            .order("timestamp", { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      touristUuid
+        ? supabase
+            .from("locations")
+            .select("timestamp")
+            .eq("tourist_id", touristUuid)
+            .eq("source", "wearable")
+            .order("timestamp", { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
     ]);
 
   const mapsUrl = `https://maps.google.com/?q=${alert.latitude},${alert.longitude}`;
@@ -67,7 +74,7 @@ export async function GET(
       case_number: generateFirCaseNumber(),
       report_datetime: new Date().toISOString(),
 
-      tourist_id: touristId,
+      tourist_id: tourist?.clerk_user_id ?? "unknown",
       tourist_full_name: tourist?.full_name ?? null,
       tourist_nationality: null,
       tourist_id_type: tourist?.id_type ?? null,
@@ -77,8 +84,8 @@ export async function GET(
       last_known_lng: alert.longitude,
       last_known_maps_url: mapsUrl,
 
-      last_gps_signal_at: lastGps?.created_at ?? null,
-      last_wearable_signal_at: lastWearable?.created_at ?? null,
+      last_gps_signal_at: lastGps?.timestamp ?? null,
+      last_wearable_signal_at: lastWearable?.timestamp ?? null,
 
       alert_id: alert.id,
       alert_type: alert.type,

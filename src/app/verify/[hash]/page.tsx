@@ -4,13 +4,13 @@ import { createSupabaseAdminClient } from "@/lib/supabase";
 import { VerificationClient } from "./VerificationClient";
 
 interface VerifyPageProps {
-  params: {
+  params: Promise<{
     hash: string;
-  };
+  }>;
 }
 
 export default async function VerifyPage({ params }: VerifyPageProps) {
-  const { hash } = params;
+  const { hash } = await params;
 
   if (!hash || hash.length !== 64) {
     notFound();
@@ -23,7 +23,7 @@ export default async function VerifyPage({ params }: VerifyPageProps) {
     .from("tourists")
     .select(`
       *,
-      emergency_contacts(name, phone_number, relationship)
+      emergency_contacts(name, phone, relationship)
     `)
     .eq("digital_id_hash", hash)
     .single();

@@ -6,7 +6,7 @@ import { smsService, validateSMSConfig } from "@/lib/smsService";
 interface EmergencyContact {
   name: string;
   email?: string;
-  phone_number?: string;
+  phone?: string;
   relationship?: string;
 }
 
@@ -14,7 +14,7 @@ interface Tourist {
   tourist_id: string;
   full_name: string;
   email: string;
-  phone_number: string;
+  phone: string;
   clerk_user_id: string;
   trip_start_date: string;
   trip_end_date: string;
@@ -51,9 +51,9 @@ export async function POST(request: NextRequest) {
       .select(`
         *,
         tourists!inner(
-          tourist_id,
+          id,
           full_name,
-          phone_number,
+          phone,
           email,
           trip_start_date,
           trip_end_date,
@@ -61,7 +61,7 @@ export async function POST(request: NextRequest) {
           sms_notifications,
           emergency_contacts(
             name,
-            phone_number,
+            phone,
             email,
             relationship
           )
@@ -81,8 +81,8 @@ export async function POST(request: NextRequest) {
     const emergencyContacts = tourist.emergency_contacts || [];
 
     // Generate tracking and digital ID links
-    const trackingLink = generateTrackingLink(alertId, tourist.tourist_id);
-    const digitalIdLink = generateDigitalIdLink(tourist.tourist_id);
+    const trackingLink = generateTrackingLink(alertId, tourist.id);
+    const digitalIdLink = generateDigitalIdLink(tourist.id);
 
     // Initialize notification results
     const notificationResults = {
@@ -153,15 +153,9 @@ export async function POST(request: NextRequest) {
     // Log notification results
     console.log(`Notification results for alert ${alertId}:`, notificationResults);
 
-    // Update alert status to indicate notifications were sent
-    await supabase
-      .from("alerts")
-      .update({
-        notification_sent: true,
-        notification_sent_at: new Date().toISOString(),
-        notification_results: notificationResults,
-      })
-      .eq("id", alertId);
+    // Update alert status to indicate notifications were sent (if schema supported it)
+    // Removed because notification_sent, notification_sent_at, notification_results don't exist
+    // on the alerts table.
 
     return NextResponse.json({
       success: true,
@@ -260,7 +254,7 @@ async function handleEmailNotifications(
           location: `${alert.latitude}, ${alert.longitude}`,
           trackingLink,
           alertTime: alert.timestamp,
-          touristPhone: tourist.phone_number,
+          touristPhone: tourist.phone,
         });
         break;
 
@@ -278,7 +272,7 @@ async function handleEmailNotifications(
           alertTime: alert.timestamp,
           currentLocation: `${alert.latitude}, ${alert.longitude}`,
           safeZone: alert.safe_zone_name || "Safe Zone",
-          touristPhone: tourist.phone_number,
+          touristPhone: tourist.phone,
         });
         break;
 
@@ -288,7 +282,7 @@ async function handleEmailNotifications(
         touristName: tourist.full_name,
         safetyScore: alert.safety_score || 85,
         activityCount: alert.activity_count || 10,
-        phone: tourist.phone_number,
+        phone: tourist.phone,
         email: tourist.email,
       });
       break;
@@ -342,7 +336,7 @@ async function handleSMSNotifications(
         alertType: alert.type,
         location: `${alert.latitude}, ${alert.longitude}`,
         trackingLink,
-        emergencyContacts: emergencyContacts.filter((contact) => contact.phone_number),
+        emergencyContacts: emergencyContacts.filter((contact) => contact.phone),
       });
     }
 
@@ -376,7 +370,7 @@ export async function GET(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
     const { data: alert, error } = await supabase
       .from("alerts")
-      .select("notification_sent, notification_sent_at, notification_results")
+      .select("id, type, created_at, resolved")
       .eq("id", alertId)
       .single();
 

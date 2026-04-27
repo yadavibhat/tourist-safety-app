@@ -23,17 +23,17 @@ export async function GET() {
   const [touristsRes, locationsRes, alertsRes, zonesRes] = await Promise.all([
     supabase
       .from("tourists")
-      .select("clerk_user_id,full_name,photo_url,safety_score")
+      .select("id, clerk_user_id,full_name,photo_url,safety_score")
       .eq("onboarding_completed", true),
     supabase
       .from("locations")
-      .select("clerk_user_id,latitude,longitude,created_at")
-      .gte("created_at", activeSince)
-      .order("created_at", { ascending: false }),
+      .select("tourist_id,latitude,longitude,timestamp")
+      .gte("timestamp", activeSince)
+      .order("timestamp", { ascending: false }),
     supabase
       .from("alerts")
-      .select("id,clerk_user_id,type,status,created_at")
-      .eq("status", "OPEN")
+      .select("id,tourist_id,type,resolved,created_at")
+      .eq("resolved", false)
       .order("created_at", { ascending: false }),
     supabase
       .from("zones")
@@ -45,16 +45,16 @@ export async function GET() {
     return NextResponse.json({ ok: false, reason: "db_error" }, { status: 500 });
   }
 
-  const latestByTourist = new Map<string, (typeof locationsRes.data)[number]>();
+  const latestByTouristId = new Map<string, (typeof locationsRes.data)[number]>();
   for (const loc of locationsRes.data ?? []) {
-    if (!latestByTourist.has(loc.clerk_user_id)) latestByTourist.set(loc.clerk_user_id, loc);
+    if (!latestByTouristId.has(loc.tourist_id)) latestByTouristId.set(loc.tourist_id, loc);
   }
 
   const alertsByTourist = new Map<string, Array<(typeof alertsRes.data)[number]>>();
   for (const a of alertsRes.data ?? []) {
-    const list = alertsByTourist.get(a.clerk_user_id) ?? [];
+    const list = alertsByTourist.get(a.tourist_id) ?? [];
     list.push(a);
-    alertsByTourist.set(a.clerk_user_id, list);
+    alertsByTourist.set(a.tourist_id, list);
   }
 
   const zones = (zonesRes.data ?? []) as ZoneRow[];
@@ -62,11 +62,11 @@ export async function GET() {
 
   const tourists = (touristsRes.data ?? [])
     .map((t) => {
-      const loc = latestByTourist.get(t.clerk_user_id);
+      const loc = latestByTouristId.get(t.id);
       if (!loc) return null;
 
-      const tAlerts = alertsByTourist.get(t.clerk_user_id) ?? [];
-      const hasOpenPanic = tAlerts.some((a) => a.type === "PANIC");
+      const tAlerts = alertsByTourist.get(t.id) ?? [];
+      const hasOpenPanic = tAlerts.some((a) => a.type?.toUpperCase() === "PANIC");
       const score = typeof t.safety_score === "number" ? t.safety_score : 80;
 
       let risk: "safe" | "moderate" | "danger" = "safe";
@@ -94,7 +94,7 @@ export async function GET() {
         name: t.full_name ?? "Tourist",
         photo_url: t.photo_url,
         safety_score: score,
-        last_seen: loc.created_at,
+        last_seen: loc.timestamp,
         latitude: loc.latitude,
         longitude: loc.longitude,
         zone_status: zoneStatus,

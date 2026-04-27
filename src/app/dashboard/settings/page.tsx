@@ -25,6 +25,14 @@ interface ProfileData {
   full_name: string;
   phone_number: string;
   preferred_language: string;
+  destination: string;
+  trip_start: string;
+  trip_end: string;
+}
+
+interface LinkedDevice {
+  device_id: string;
+  created_at: string;
 }
 
 interface EmergencyContactResponse {
@@ -52,18 +60,25 @@ export default function DashboardSettingsPage() {
   const { touristData, isLoading, isRedirecting, error } = useTouristData();
   const [isEditingContacts, setIsEditingContacts] = useState(false);
   const [isUpdatingProfile, setIsUpdatingProfile] = useState(false);
+  const [isUpdatingContacts, setIsUpdatingContacts] = useState(false);
   const [newContact, setNewContact] = useState<EmergencyContact>({ name: "", phone: "", relationship: "" });
   const [emergencyContacts, setEmergencyContacts] = useState<EmergencyContact[]>([]);
   const [profileData, setProfileData] = useState<ProfileData>({
     full_name: "",
     phone_number: "",
     preferred_language: "",
+    destination: "",
+    trip_start: "",
+    trip_end: "",
   });
   const [deviceIdInput, setDeviceIdInput] = useState("");
   const [linkedDeviceId, setLinkedDeviceId] = useState<string | null>(null);
+  const [linkedDevices, setLinkedDevices] = useState<LinkedDevice[]>([]);
+  const [isFetchingDevices, setIsFetchingDevices] = useState(false);
   const [verifyStatus, setVerifyStatus] = useState<"idle" | "checking" | "available" | "unavailable">("idle");
   const [verifyReason, setVerifyReason] = useState<string | null>(null);
   const [isLinkingDevice, setIsLinkingDevice] = useState(false);
+  const [isUnlinkingDevice, setIsUnlinkingDevice] = useState<string | null>(null);
 
   const {
     bleSupported,
@@ -76,13 +91,48 @@ export default function DashboardSettingsPage() {
   } = useBluetoothWearable();
 
   useEffect(() => {
-    const fetchProfile = async () => {
+    // Populate simple profile data immediately from the robust touristData hook
+    if (touristData) {
+      setProfileData({
+        full_name: touristData.full_name || "",
+        phone_number: touristData.phone_number || "",
+        preferred_language: touristData.preferred_language || "English",
+        destination: touristData.destination || "",
+        trip_start: touristData.trip_start_date || "",
+        trip_end: touristData.trip_end_date || "",
+      });
+      setLinkedDeviceId(touristData.device_id ?? null);
+    }
+
+    const fetchLinkedDevices = async () => {
+      try {
+        setIsFetchingDevices(true);
+        const res = await fetch("/api/wearable/history");
+        if (res.ok) {
+          const json = await res.json();
+          if (json.data) {
+            setLinkedDevices(json.data);
+          }
+        }
+      } catch (e) {
+        console.error("Failed to fetch linked devices", e);
+      } finally {
+        setIsFetchingDevices(false);
+      }
+    };
+    if (touristData) {
+      fetchLinkedDevices();
+    }
+
+    const fetchContacts = async () => {
       try {
         const response = await fetch("/api/tourist/profile");
         const json = await response.json();
 
         if (!response.ok || json.ok === false) {
-          toast.error("Unable to load profile settings.");
+          toast.error("Unable to load profile settings.", {
+            style: { color: "white", backgroundColor: "#ef4444" }
+          });
           return;
         }
 
@@ -90,6 +140,9 @@ export default function DashboardSettingsPage() {
           full_name: json.profile?.full_name || "",
           phone_number: json.profile?.phone_number || "",
           preferred_language: json.profile?.preferred_language || "English",
+          destination: json.profile?.destination || "",
+          trip_start: json.profile?.trip_start_date || "",
+          trip_end: json.profile?.trip_end_date || "",
         });
         setLinkedDeviceId(json.profile?.device_id ?? null);
         setEmergencyContacts(
@@ -102,64 +155,116 @@ export default function DashboardSettingsPage() {
         );
       } catch (error) {
         console.error(error);
-        toast.error("Failed to load profile settings.");
+        toast.error("Failed to load profile settings.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
       }
     };
 
-    fetchProfile();
-  }, []);
+    fetchContacts();
+  }, [touristData]);
 
   const handleAddContact = () => {
     if (newContact.name && newContact.phone && newContact.relationship) {
       setEmergencyContacts([...emergencyContacts, { ...newContact, id: `${Date.now()}` }]);
       setNewContact({ name: "", phone: "", relationship: "" });
-      toast.success("Emergency contact added successfully");
+      setIsEditingContacts(false);
+      toast.success("Emergency contact added locally.", {
+        style: { color: "white", backgroundColor: "#22c55e" }
+      });
     } else {
-      toast.error("Please fill all contact fields");
+      toast.error("Please fill all contact fields", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
     }
   };
 
   const handleRemoveContact = (id?: number | string) => {
     if (!id) return;
     setEmergencyContacts(emergencyContacts.filter(contact => contact.id !== id));
-    toast.success("Emergency contact removed");
+    toast.success("Emergency contact removed locally.", {
+      style: { color: "white", backgroundColor: "#22c55e" }
+    });
   };
 
-  const handleUpdateProfile = async () => {
-    setIsUpdatingProfile(true);
-
-    if (!profileData.full_name || !profileData.phone_number || !profileData.preferred_language) {
-      toast.error("Full name, phone number, and language are required.");
-      setIsUpdatingProfile(false);
-      return;
-    }
+  const handleSaveEmergencyContacts = async () => {
+    setIsUpdatingContacts(true);
 
     try {
-      const response = await fetch("/api/tourist/profile", {
-        method: "PATCH",
+      const response = await fetch("/api/emergency-contacts/update", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          full_name: profileData.full_name,
-          phone_number: profileData.phone_number,
-          preferred_language: profileData.preferred_language,
-          emergency_contacts: emergencyContacts.map((contact) => ({
+          contacts: emergencyContacts.map((contact) => ({
             name: contact.name,
-            phone_number: contact.phone,
+            phone: contact.phone,
             relationship: contact.relationship,
           })),
         }),
       });
 
       const json = await response.json();
-      if (!response.ok || json.ok === false) {
-        toast.error("Failed to save profile settings.");
+      if (!response.ok || !json.ok) {
+        toast.error(json.error || "Failed to save emergency contacts.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
         return;
       }
 
-      toast.success("Profile updated successfully");
+      toast.success("Settings saved successfully", {
+        style: { color: "white", backgroundColor: "#22c55e" }
+      });
     } catch (error) {
       console.error(error);
-      toast.error("Failed to update profile.");
+      toast.error("Failed to save emergency contacts.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
+    } finally {
+      setIsUpdatingContacts(false);
+    }
+  };
+
+  const handleUpdateProfile = async () => {
+    setIsUpdatingProfile(true);
+
+    if (!profileData.full_name || !profileData.phone_number || !profileData.preferred_language) {
+      toast.error("Full name, phone number, and language are required.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
+      setIsUpdatingProfile(false);
+      return;
+    }
+
+    try {
+      const response = await fetch("/api/tourists/update", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: profileData.full_name,
+          phone: profileData.phone_number,
+          destination: profileData.destination,
+          trip_start: profileData.trip_start,
+          trip_end: profileData.trip_end,
+          preferred_language: profileData.preferred_language,
+        }),
+      });
+
+      const json = await response.json();
+      if (!response.ok || !json.ok) {
+        toast.error(json.error || "Failed to save profile settings.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
+        return;
+      }
+
+      toast.success("Settings saved successfully", {
+        style: { color: "white", backgroundColor: "#22c55e" }
+      });
+    } catch (error) {
+      console.error(error);
+      toast.error("Failed to update settings.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
     } finally {
       setIsUpdatingProfile(false);
     }
@@ -168,7 +273,9 @@ export default function DashboardSettingsPage() {
   const verifyDevice = async () => {
     const trimmedDeviceId = deviceIdInput.trim();
     if (!trimmedDeviceId) {
-      toast.error("Enter a device ID to verify.");
+      toast.error("Enter a device ID to verify.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
       return;
     }
 
@@ -182,29 +289,39 @@ export default function DashboardSettingsPage() {
       if (!res.ok || json.ok === false) {
         setVerifyStatus("unavailable");
         setVerifyReason(json.reason ?? "verification_failed");
-        toast.error("Wearable verification failed.");
+        toast.error("Wearable verification failed.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
         return;
       }
 
       if (json.available) {
         setVerifyStatus("available");
-        toast.success("Wearable is available for linking.");
+        toast.success("Wearable is available for linking.", {
+          style: { color: "white", backgroundColor: "#22c55e" }
+        });
       } else {
         setVerifyStatus("unavailable");
         setVerifyReason(json.reason ?? "unavailable");
-        toast.error("This wearable cannot be linked.");
+        toast.error("This wearable cannot be linked.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
       }
     } catch {
       setVerifyStatus("unavailable");
       setVerifyReason("network_error");
-      toast.error("Failed to verify wearable.");
+      toast.error("Failed to verify wearable.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
     }
   };
 
   const linkDevice = async () => {
     const trimmedDeviceId = deviceIdInput.trim();
     if (!trimmedDeviceId) {
-      toast.error("Enter a device ID to link.");
+      toast.error("Enter a device ID to link.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
       return;
     }
 
@@ -217,24 +334,88 @@ export default function DashboardSettingsPage() {
       });
       const json = await res.json();
 
-      if (!res.ok || json.ok === false) {
-        toast.error(json.error ?? "Failed to link wearable device.");
+      if (!res.ok || !json.ok) {
+        toast.error(json.error || "Failed to link wearable device.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
         return;
       }
 
       setLinkedDeviceId(trimmedDeviceId);
-      setVerifyStatus("available");
-      toast.success("Wearable linked successfully.");
-    } catch {
-      toast.error("Unable to link wearable device.");
+      setVerifyStatus("idle");
+      setDeviceIdInput("");
+      
+      // Refresh the device history
+      try {
+        const historyRes = await fetch("/api/wearable/history");
+        if (historyRes.ok) {
+          const historyJson = await historyRes.json();
+          if (historyJson.data) setLinkedDevices(historyJson.data);
+        }
+      } catch (e) {
+        console.error("Failed to refresh device history", e);
+      }
+
+      toast.success("Wearable linked successfully", {
+        style: { color: "white", backgroundColor: "#22c55e" }
+      });
+    } catch (error) {
+      console.error("Link device error:", error);
+      toast.error("Unable to link wearable device.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
     } finally {
       setIsLinkingDevice(false);
     }
   };
 
+  const handleUnlinkDevice = async (deviceIdToUnlink: string) => {
+    setIsUnlinkingDevice(deviceIdToUnlink);
+    try {
+      const res = await fetch("/api/wearable/unlink", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: deviceIdToUnlink }),
+      });
+      const json = await res.json();
+
+      if (!res.ok || !json.ok) {
+        toast.error(json.error || "Failed to unlink wearable device.", {
+          style: { color: "white", backgroundColor: "#ef4444" }
+        });
+        return;
+      }
+
+      // If we unlinked the active device, clear it
+      if (linkedDeviceId === deviceIdToUnlink) {
+        setLinkedDeviceId(null);
+      }
+
+      // Refresh the device history
+      const historyRes = await fetch("/api/wearable/history");
+      if (historyRes.ok) {
+        const historyJson = await historyRes.json();
+        if (historyJson.data) setLinkedDevices(historyJson.data);
+      }
+
+      toast.success(`Unlinked ${deviceIdToUnlink} successfully`, {
+        style: { color: "white", backgroundColor: "#22c55e" }
+      });
+    } catch (error) {
+      console.error("Unlink device error:", error);
+      toast.error("Unable to unlink wearable device.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
+    } finally {
+      setIsUnlinkingDevice(null);
+    }
+  };
+
   const handleConnectBluetooth = async () => {
     if (!bleSupported) {
-      toast.error("Bluetooth is not supported by this browser.");
+      toast.error("Bluetooth is not supported by this browser.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
       return;
     }
 
@@ -243,9 +424,13 @@ export default function DashboardSettingsPage() {
       setDeviceIdInput(deviceId);
       setVerifyStatus("idle");
       setVerifyReason(null);
-      toast.success("Wearable discovered via Bluetooth. Device ID has been filled.");
+      toast.success("Wearable discovered via Bluetooth.", {
+        style: { color: "white", backgroundColor: "#22c55e" }
+      });
     } catch {
-      toast.error("Failed to connect to wearable via Bluetooth.");
+      toast.error("Failed to connect via Bluetooth.", {
+        style: { color: "white", backgroundColor: "#ef4444" }
+      });
     }
   };
 
@@ -332,6 +517,35 @@ export default function DashboardSettingsPage() {
                     onChange={(e) => setProfileData({ ...profileData, phone_number: e.target.value })}
                     placeholder="Enter your phone number"
                   />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="destination">Primary Destination</Label>
+                  <Input
+                    id="destination"
+                    value={profileData.destination}
+                    onChange={(e) => setProfileData({ ...profileData, destination: e.target.value })}
+                    placeholder="e.g. New Delhi, Goa"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="tripStart">Trip Start</Label>
+                    <Input
+                      id="tripStart"
+                      type="date"
+                      value={profileData.trip_start}
+                      onChange={(e) => setProfileData({ ...profileData, trip_start: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="tripEnd">Trip End</Label>
+                    <Input
+                      id="tripEnd"
+                      type="date"
+                      value={profileData.trip_end}
+                      onChange={(e) => setProfileData({ ...profileData, trip_end: e.target.value })}
+                    />
+                  </div>
                 </div>
               </div>
               <div className="space-y-2">
@@ -455,167 +669,170 @@ export default function DashboardSettingsPage() {
                     </div>
                   ))
                 )}
+                {emergencyContacts.length > 0 && (
+                  <div className="pt-4 border-t">
+                    <Button 
+                      onClick={handleSaveEmergencyContacts} 
+                      disabled={isUpdatingContacts}
+                      className="w-full"
+                    >
+                      <Save className="h-4 w-4 mr-2" />
+                      {isUpdatingContacts ? "Saving..." : "Save Contacts"}
+                    </Button>
+                  </div>
+                )}
               </div>
             </CardContent>
           </Card>
 
-          {/* Device Status */}
+          {/* Bluetooth Connection */}
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center">
                 <Smartphone className="h-5 w-5 mr-2" />
-                Wearable Device Status
+                Bluetooth Connection
               </CardTitle>
               <CardDescription>
-                Check the status of your linked safety wearable device
+                Connect your wearable to the browser (for supported devices)
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="space-y-4">
-                <div className="flex items-center justify-between p-4 border rounded-lg">
-                  <div className="flex items-center space-x-3">
-                    <div
-                      className={`w-3 h-3 rounded-full ${linkedDeviceId ? "bg-green-500" : "bg-gray-400"}`}
-                    />
-                    <div>
-                      <p className="font-medium">
-                        {linkedDeviceId ? "Device linked" : "No device linked"}
-                      </p>
-                      <p className="text-sm text-gray-600">
-                        {linkedDeviceId ? `Device ID: ${linkedDeviceId}` : "Link a wearable to enable location updates."}
-                      </p>
-                    </div>
-                  </div>
-                  <Badge variant={linkedDeviceId ? "default" : "secondary"}>
-                    {linkedDeviceId ? "Connected" : "Not connected"}
-                  </Badge>
-                </div>
-
-                {!linkedDeviceId && (
-                  <div className="space-y-3">
-                    {bleSupported ? (
-                      <div className="space-y-3">
-                        <div className="flex flex-wrap items-center gap-3">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={handleConnectBluetooth}
-                            disabled={bleStatus === "scanning" || bleStatus === "connecting"}
-                          >
-                            {bleStatus === "scanning"
-                              ? "Scanning..."
-                              : bleStatus === "connecting"
-                              ? "Connecting..."
-                              : bleConnected
-                              ? "Bluetooth connected"
-                              : "Connect wearable by Bluetooth"}
-                          </Button>
-                          {bleConnected && (
-                            <Button type="button" variant="secondary" onClick={disconnectWearable}>
-                              Disconnect Bluetooth
-                            </Button>
-                          )}
-                        </div>
-                        {bleDeviceName && (
-                          <p className="text-sm text-gray-600">
-                            Connected device: {bleDeviceName}
-                          </p>
-                        )}
-                        {bleStatus === "error" && bleError && (
-                          <p className="text-sm text-red-700">Bluetooth error: {bleError}</p>
-                        )}
-                        <div className="border-t pt-3">
-                          <div className="space-y-2">
-                            <Label htmlFor="deviceId">Wearable Device ID</Label>
-                            <Input
-                              id="deviceId"
-                              value={deviceIdInput}
-                              onChange={(e) => {
-                                setDeviceIdInput(e.target.value);
-                                setVerifyStatus("idle");
-                                setVerifyReason(null);
-                              }}
-                              placeholder="Enter your wearable device ID"
-                            />
-                          </div>
-                          <div className="flex flex-wrap items-center gap-3">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              onClick={verifyDevice}
-                              disabled={verifyStatus === "checking" || !deviceIdInput.trim()}
-                            >
-                              {verifyStatus === "checking" ? "Verifying..." : "Verify device"}
-                            </Button>
-                            {verifyStatus === "available" && (
-                              <Button
-                                type="button"
-                                onClick={linkDevice}
-                                disabled={isLinkingDevice}
-                              >
-                                {isLinkingDevice ? "Linking..." : "Link wearable"}
-                              </Button>
-                            )}
-                          </div>
-                          {verifyStatus === "available" && (
-                            <div className="text-sm text-green-700">Device is available and ready to link.</div>
-                          )}
-                          {verifyStatus === "unavailable" && (
-                            <div className="text-sm text-red-700">
-                              Unable to verify device{verifyReason ? `: ${verifyReason}` : "."}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-3">
-                        <p className="text-sm text-gray-600">
-                          Your browser does not currently support Web Bluetooth. Use a compatible browser such as Chrome on Android or Edge/Chrome on desktop.
-                        </p>
-                        <div className="space-y-2">
-                          <Label htmlFor="deviceId">Wearable Device ID</Label>
-                          <Input
-                            id="deviceId"
-                            value={deviceIdInput}
-                            onChange={(e) => {
-                              setDeviceIdInput(e.target.value);
-                              setVerifyStatus("idle");
-                              setVerifyReason(null);
-                            }}
-                            placeholder="Enter your wearable device ID"
-                          />
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={verifyDevice}
-                            disabled={verifyStatus === "checking" || !deviceIdInput.trim()}
-                          >
-                            {verifyStatus === "checking" ? "Verifying..." : "Verify device"}
-                          </Button>
-                          {verifyStatus === "available" && (
-                            <Button
-                              type="button"
-                              onClick={linkDevice}
-                              disabled={isLinkingDevice}
-                            >
-                              {isLinkingDevice ? "Linking..." : "Link wearable"}
-                            </Button>
-                          )}
-                        </div>
-                        {verifyStatus === "available" && (
-                          <div className="text-sm text-green-700">Device is available and ready to link.</div>
-                        )}
-                        {verifyStatus === "unavailable" && (
-                          <div className="text-sm text-red-700">
-                            Unable to verify device{verifyReason ? `: ${verifyReason}` : "."}
-                          </div>
-                        )}
-                      </div>
+              {bleSupported ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={handleConnectBluetooth}
+                      disabled={bleStatus === "scanning" || bleStatus === "connecting"}
+                    >
+                      {bleStatus === "scanning"
+                        ? "Scanning..."
+                        : bleStatus === "connecting"
+                        ? "Connecting..."
+                        : bleConnected
+                        ? "Bluetooth connected"
+                        : "Connect wearable by Bluetooth"}
+                    </Button>
+                    {bleConnected && (
+                      <Button type="button" variant="secondary" onClick={disconnectWearable}>
+                        Disconnect Bluetooth
+                      </Button>
                     )}
                   </div>
-                )}
+                  {bleDeviceName && (
+                    <p className="text-sm text-gray-600">
+                      Connected via Bluetooth: {bleDeviceName}
+                    </p>
+                  )}
+                  {bleStatus === "error" && bleError && (
+                    <p className="text-sm text-red-700">Bluetooth error: {bleError}</p>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-sm text-gray-600">
+                    Your browser does not currently support Web Bluetooth. Use a compatible browser such as Chrome on Android or Edge/Chrome on desktop.
+                  </p>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Wearable Device Management */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center">
+                <Smartphone className="h-5 w-5 mr-2" />
+                Wearable Devices
+              </CardTitle>
+              <CardDescription>
+                Manage your linked safety wearables
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="space-y-6">
+                
+                {/* Linked Devices History */}
+                <div className="space-y-3">
+                  <p className="text-sm font-medium text-gray-900">Linked Devices</p>
+                  {isFetchingDevices ? (
+                    <div className="text-sm text-gray-500 animate-pulse">Loading devices...</div>
+                  ) : linkedDevices.length > 0 ? (
+                    <div className="space-y-3">
+                      {linkedDevices.map((device) => (
+                        <div key={device.device_id} className="flex items-center justify-between p-3 border rounded-lg bg-gray-50">
+                          <div className="flex items-center space-x-3">
+                            <div className={`w-3 h-3 rounded-full ${linkedDeviceId === device.device_id ? "bg-green-500" : "bg-gray-400"}`} />
+                            <div>
+                              <p className="font-medium text-sm">{device.device_id}</p>
+                              <p className="text-xs text-gray-500">
+                                {linkedDeviceId === device.device_id ? "Active device" : "Inactive"}
+                              </p>
+                            </div>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => handleUnlinkDevice(device.device_id)}
+                            disabled={isUnlinkingDevice === device.device_id}
+                          >
+                            <Trash2 className="h-4 w-4 text-red-500" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-sm text-gray-500">No wearables linked yet.</p>
+                  )}
+                </div>
+
+                {/* Link New Device */}
+                <div className="space-y-3 border-t pt-4">
+                  <p className="text-sm font-medium text-gray-900">Link a New Device</p>
+                  <div className="space-y-2">
+                    <Label htmlFor="deviceId">Wearable Device ID</Label>
+                    <Input
+                      id="deviceId"
+                      value={deviceIdInput}
+                      onChange={(e) => {
+                        setDeviceIdInput(e.target.value);
+                        setVerifyStatus("idle");
+                        setVerifyReason(null);
+                      }}
+                      placeholder="e.g. WD-001 or AEGIS_BAND_01"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={verifyDevice}
+                      disabled={verifyStatus === "checking" || !deviceIdInput.trim()}
+                    >
+                      {verifyStatus === "checking" ? "Verifying..." : "Verify device"}
+                    </Button>
+                    {verifyStatus === "available" && (
+                      <Button
+                        type="button"
+                        onClick={linkDevice}
+                        disabled={isLinkingDevice}
+                      >
+                        {isLinkingDevice ? "Linking..." : "Link wearable"}
+                      </Button>
+                    )}
+                  </div>
+                  {verifyStatus === "available" && (
+                    <div className="text-sm text-green-700">Device is available and ready to link.</div>
+                  )}
+                  {verifyStatus === "unavailable" && (
+                    <div className="text-sm text-red-700">
+                      Unable to verify device{verifyReason ? `: ${verifyReason}` : "."}
+                    </div>
+                  )}
+                </div>
+
               </div>
             </CardContent>
           </Card>

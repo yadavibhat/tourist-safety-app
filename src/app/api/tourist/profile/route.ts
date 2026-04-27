@@ -24,18 +24,23 @@ export async function GET() {
   }
 
   const supabase = createSecureSupabaseClient(userId);
-  const [{ data: tourist, error: touristError }, { data: contacts, error: contactsError }] = await Promise.all([
-    supabase
-      .from("tourists")
-      .select("full_name, phone_number, preferred_language, device_id")
-      .eq("clerk_user_id", userId)
-      .maybeSingle(),
-    supabase
-      .from("emergency_contacts")
-      .select("id, name, phone_number, relationship")
-      .eq("clerk_user_id", userId)
-      .order("created_at", { ascending: false }),
-  ]);
+  const { data: tourist, error: touristError } = await supabase
+    .from("tourists")
+    .select("id, full_name, phone_number, preferred_language, device_id, destination, trip_start_date, trip_end_date, digital_id_hash, digital_id_qr")
+    .eq("clerk_user_id", userId)
+    .maybeSingle();
+
+  if (touristError || !tourist) {
+    return NextResponse.json(
+      { ok: false, reason: "db_error" },
+      { status: 500, headers: securityHeaders }
+    );
+  }
+
+  const { data: contacts, error: contactsError } = await supabase
+    .from("emergency_contacts")
+    .select("id, name, phone, relationship")
+    .eq("tourist_id", tourist.id);
 
   if (touristError || contactsError) {
     return NextResponse.json(
@@ -48,7 +53,12 @@ export async function GET() {
     {
       ok: true,
       profile: tourist ?? null,
-      emergencyContacts: contacts ?? [],
+      emergencyContacts: (contacts ?? []).map((c: any) => ({
+        id: c.id,
+        name: c.name,
+        phone_number: c.phone,
+        relationship: c.relationship
+      })),
     },
     { headers: securityHeaders }
   );
@@ -70,12 +80,49 @@ export async function PATCH(request: Request) {
   }
 
   const { full_name, phone_number, preferred_language, emergency_contacts } = parseResult.data;
+  
+  // Generate new digital ID hash and QR code since personal info might have changed
+  const digitalIdData = {
+    clerk_user_id: userId,
+    full_name,
+    phone_number
+  };
+  
+  const { createHash } = await import("node:crypto");
+  const digitalIdHash = createHash('sha256')
+    .update(JSON.stringify(digitalIdData))
+    .digest('hex');
+  
+  const qrCodeData = JSON.stringify({
+    tourist_id: userId,
+    hash: digitalIdHash,
+    name: full_name,
+    phone: phone_number,
+    verified: true
+  });
+  
+  const QRCode = await import("qrcode");
+  let digitalIdQr = null;
+  try {
+    digitalIdQr = await QRCode.toDataURL(qrCodeData);
+  } catch (qrError) {
+    console.error("QR generation error in profile PATCH:", qrError);
+  }
+
   const supabase = createSecureSupabaseClient(userId);
 
-  const { error: touristError } = await supabase
+  const { data: tourist, error: touristError } = await supabase
     .from("tourists")
-    .update({ full_name, phone_number, preferred_language, updated_at: new Date().toISOString() })
-    .eq("clerk_user_id", userId);
+    .update({ 
+      full_name, 
+      phone_number, 
+      preferred_language, 
+      digital_id_hash: digitalIdHash,
+      digital_id_qr: digitalIdQr
+    })
+    .eq("clerk_user_id", userId)
+    .select("id")
+    .single();
 
   if (touristError) {
     return NextResponse.json({ ok: false, reason: "db_error" }, { status: 500, headers: securityHeaders });
@@ -84,16 +131,16 @@ export async function PATCH(request: Request) {
   const { error: deleteError } = await supabase
     .from("emergency_contacts")
     .delete()
-    .eq("clerk_user_id", userId);
+    .eq("tourist_id", tourist.id);
 
   if (deleteError) {
     return NextResponse.json({ ok: false, reason: "db_error" }, { status: 500, headers: securityHeaders });
   }
 
   const formattedContacts = emergency_contacts.map((contact) => ({
-    clerk_user_id: userId,
+    tourist_id: tourist.id,
     name: contact.name,
-    phone_number: contact.phone_number,
+    phone: contact.phone_number,
     relationship: contact.relationship,
   }));
 
